@@ -1,9 +1,5 @@
 use crate::{
-    HttpHandler,
-    NoopHandler,
-    Proxy,
-    WebSocketHandler,
-    certificate_authority::CertificateAuthority,
+    HttpHandler, NoopHandler, Proxy, WebSocketHandler, certificate_authority::CertificateAuthority,
 };
 use hyper_util::{
     client::legacy::{Builder as ClientBuilder, connect::Connect},
@@ -19,6 +15,10 @@ use thiserror::Error;
 use tokio::net::TcpListener;
 use tokio_rustls::rustls::{ClientConfig, crypto::CryptoProvider};
 use tokio_tungstenite::Connector;
+
+use hyper::Uri;
+#[cfg(feature = "rustls-client")]
+use hyper_http_proxy::{Intercept, Proxy as HttpProxy, ProxyConnector};
 
 #[derive(Debug, Error)]
 #[non_exhaustive]
@@ -162,6 +162,64 @@ impl<CA> ProxyBuilder<WantsClient<CA>> {
 
         let https = https.build();
 
+        ProxyBuilder(WantsHandlers {
+            al: self.0.al,
+            ca: self.0.ca,
+            http_connector: Ok(https),
+            client: None,
+            http_handler: NoopHandler::new(),
+            websocket_handler: NoopHandler::new(),
+            websocket_connector: Some(Connector::Rustls(Arc::new(rustls_config))),
+            server: None,
+            graceful_shutdown: pending(),
+        })
+    }
+
+    #[cfg(feature = "rustls-client")]
+    pub fn with_rustls_connector_with_upstream(
+        self,
+        provider: CryptoProvider,
+        upstream_uri: Uri, // 传入上游代理地址，比如 http://127.0.0.1:7890
+    ) -> ProxyBuilder<WantsHandlers<CA, impl Connect + Clone, NoopHandler, NoopHandler, Pending<()>>>
+    {
+        use hyper_rustls::ConfigBuilderExt;
+
+        // 1. 和原来一样先搞出 rustls_config
+        let rustls_config = match ClientConfig::builder_with_provider(Arc::new(provider))
+            .with_safe_default_protocol_versions()
+        {
+            Ok(config) => config.with_webpki_roots().with_no_client_auth(),
+            Err(e) => {
+                return ProxyBuilder(WantsHandlers {
+                    al: self.0.al,
+                    ca: self.0.ca,
+                    http_connector: Err(Error::from(e)),
+                    client: None,
+                    http_handler: NoopHandler::new(),
+                    websocket_handler: NoopHandler::new(),
+                    websocket_connector: None,
+                    server: None,
+                    graceful_shutdown: pending(),
+                });
+            }
+        };
+
+        // 2. 先构造“直连”的 HttpsConnector
+        let https = hyper_rustls::HttpsConnectorBuilder::new()
+            .with_tls_config(rustls_config.clone())
+            .https_or_http()
+            .enable_http1();
+
+        #[cfg(feature = "http2")]
+        let https = https.enable_http2();
+
+        let https = https.build();
+
+        // 3. 再用 hyper-http-proxy 把它包成带上游的 ProxyConnector
+        let upstream = HttpProxy::new(Intercept::All, upstream_uri);
+        let https = ProxyConnector::from_proxy_unsecured(https, upstream);
+
+        // 4. 剩下照抄原来的逻辑
         ProxyBuilder(WantsHandlers {
             al: self.0.al,
             ca: self.0.ca,
