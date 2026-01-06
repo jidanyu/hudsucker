@@ -3,13 +3,11 @@ mod internal;
 pub mod builder;
 
 use crate::{
-    Error,
-    HttpHandler,
-    WebSocketHandler,
-    builder::ProxyBuilder,
+    Error, HttpHandler, WebSocketHandler, builder::ProxyBuilder,
     certificate_authority::CertificateAuthority,
 };
 use builder::{AddrOrListener, WantsAddr};
+use hyper::Uri;
 use hyper::service::service_fn;
 use hyper_util::{
     client::legacy::{Builder as ClientBuilder, Client, connect::Connect},
@@ -73,6 +71,8 @@ use tracing::error;
 pub struct Proxy<C, CA, H, W, F> {
     al: AddrOrListener,
     ca: Arc<CA>,
+
+    upstream_no_tls: Option<Uri>,
     http_connector: C,
     client: Option<ClientBuilder>,
     http_handler: H,
@@ -148,6 +148,7 @@ where
                     let http_handler = self.http_handler.clone();
                     let websocket_handler = self.websocket_handler.clone();
                     let websocket_connector = self.websocket_connector.clone();
+                    let upstream_no_tls = self.upstream_no_tls.clone();
 
                     shutdown.spawn_task_fn(move |guard| async move {
                         let conn = server.serve_connection_with_upgrades(
@@ -161,6 +162,7 @@ where
                                     websocket_handler: websocket_handler.clone(),
                                     websocket_connector: websocket_connector.clone(),
                                     client_addr,
+                                    upstream_no_tls:upstream_no_tls.clone(),
                                 }
                                 .proxy(req)
                             }),

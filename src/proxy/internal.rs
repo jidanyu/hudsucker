@@ -53,6 +53,7 @@ pub(crate) struct InternalProxy<C, CA, H, W> {
     pub websocket_handler: W,
     pub websocket_connector: Option<Connector>,
     pub client_addr: SocketAddr,
+    pub upstream_no_tls: Option<Uri>,
 }
 
 impl<C, CA, H, W> Clone for InternalProxy<C, CA, H, W>
@@ -70,6 +71,7 @@ where
             websocket_handler: self.websocket_handler.clone(),
             websocket_connector: self.websocket_connector.clone(),
             client_addr: self.client_addr,
+            upstream_no_tls: self.upstream_no_tls.clone(),
         }
     }
 }
@@ -216,49 +218,54 @@ where
                                 }
                             }
 
-                            // let mut server = match TcpStream::connect(authority.as_ref()).await {
-                            //     Ok(server) => server,
-                            //     Err(e) => {
-                            //         error!("Failed to connect to {}: {}", authority, e);
-                            //         return;
-                            //     }
-                            // };
-                            // should_intercept == false 分支里，替换直连为“走上游 CONNECT”
-                            let upstream_uri: Uri = "http://127.0.0.1:7890".parse().unwrap(); // 你可以改成从 self 里取
-                            let upstream = HttpProxy::new(Intercept::All, upstream_uri);
+                            if let Some(upstream_uri) = self.upstream_no_tls.clone() {
+                                // ✅ 走上游 CONNECT（只建隧道，不做 TLS）
+                                let upstream = HttpProxy::new(Intercept::All, upstream_uri);
+                                let mut tunnel = ProxyConnector::from_proxy_unsecured(
+                                    HttpConnector::new(),
+                                    upstream,
+                                );
 
-                            // 关键：unsecured => tls = None（只建 CONNECT 隧道，不做 TLS 握手）
-                            let mut tunnel = ProxyConnector::from_proxy_unsecured(
-                                HttpConnector::new(),
-                                upstream,
-                            );
+                                let dst = Uri::builder()
+                                    .scheme("https") // ✅ 必须 https 才会触发 CONNECT
+                                    .authority(authority.clone()) // example.com:443
+                                    .path_and_query("/")
+                                    .build()
+                                    .expect("build dst uri");
 
-                            // 关键：scheme 必须是 https，这样 ProxyConnector 才会对上游发 CONNECT
-                            let dst = Uri::builder()
-                                .scheme("https")
-                                .authority(authority.clone()) // authority 形如 example.com:443
-                                .path_and_query("/")
-                                .build()
-                                .expect("build dst uri");
+                                let server = match TowerService::call(&mut tunnel, dst).await {
+                                    Ok(server) => server,
+                                    Err(e) => {
+                                        error!(
+                                            "Failed to CONNECT via upstream to {}: {}",
+                                            authority, e
+                                        );
+                                        return;
+                                    }
+                                };
 
-                            let server = match TowerService::call(&mut tunnel, dst).await {
-                                Ok(server) => server,
-                                Err(e) => {
-                                    error!(
-                                        "Failed to CONNECT via upstream to {}: {}",
-                                        authority, e
-                                    );
-                                    return;
+                                let mut server = TokioIo::new(server);
+                                if let Err(e) =
+                                    tokio::io::copy_bidirectional(&mut upgraded, &mut server).await
+                                {
+                                    error!("Failed to tunnel to {}: {}", authority, e);
                                 }
-                            };
+                            } else {
+                                // ✅ 直连
+                                let mut server = match TcpStream::connect(authority.as_ref()).await
+                                {
+                                    Ok(s) => s,
+                                    Err(e) => {
+                                        error!("Failed to connect to {}: {}", authority, e);
+                                        return;
+                                    }
+                                };
 
-                            // ✅ 关键：ProxyStream 是 hyper I/O，包一层 TokioIo 变成 tokio I/O
-                            let mut server = TokioIo::new(server);
-
-                            if let Err(e) =
-                                tokio::io::copy_bidirectional(&mut upgraded, &mut server).await
-                            {
-                                error!("Failed to tunnel to {}: {}", authority, e);
+                                if let Err(e) =
+                                    tokio::io::copy_bidirectional(&mut upgraded, &mut server).await
+                                {
+                                    error!("Failed to tunnel to {}: {}", authority, e);
+                                }
                             }
                         }
                         Err(e) => error!("Upgrade error: {}", e),
@@ -453,6 +460,7 @@ mod tests {
             websocket_handler: crate::NoopHandler::new(),
             websocket_connector: None,
             client_addr: "127.0.0.1:8080".parse().unwrap(),
+            upstream_no_tls: None,
         }
     }
 

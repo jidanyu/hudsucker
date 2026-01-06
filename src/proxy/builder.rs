@@ -6,6 +6,7 @@ use hyper_util::{
     rt::TokioExecutor,
     server::conn::auto::Builder as ServerBuilder,
 };
+
 use std::{
     future::{Pending, pending},
     net::SocketAddr,
@@ -112,7 +113,11 @@ pub struct WantsCa {
 impl ProxyBuilder<WantsCa> {
     /// Set the certificate authority to use.
     pub fn with_ca<CA: CertificateAuthority>(self, ca: CA) -> ProxyBuilder<WantsClient<CA>> {
-        ProxyBuilder(WantsClient { al: self.0.al, ca })
+        ProxyBuilder(WantsClient {
+            al: self.0.al,
+            ca,
+            upstream: None,
+        })
     }
 }
 
@@ -121,9 +126,16 @@ impl ProxyBuilder<WantsCa> {
 pub struct WantsClient<CA> {
     al: AddrOrListener,
     ca: CA,
+    upstream: Option<Uri>, //use for no mitm ,but still through upstream
 }
 
 impl<CA> ProxyBuilder<WantsClient<CA>> {
+    pub fn with_upstream_proxy_without_mitm(self, upstream_uri: Uri) -> Self {
+        ProxyBuilder(WantsClient {
+            upstream: Some(upstream_uri),
+            ..self.0
+        })
+    }
     /// Use a hyper-rustls connector.
     #[cfg(feature = "rustls-client")]
     pub fn with_rustls_connector(
@@ -141,6 +153,8 @@ impl<CA> ProxyBuilder<WantsClient<CA>> {
                 return ProxyBuilder(WantsHandlers {
                     al: self.0.al,
                     ca: self.0.ca,
+
+                    upstream_no_tls: self.0.upstream,
                     http_connector: Err(Error::from(e)),
                     client: None,
                     http_handler: NoopHandler::new(),
@@ -165,6 +179,8 @@ impl<CA> ProxyBuilder<WantsClient<CA>> {
         ProxyBuilder(WantsHandlers {
             al: self.0.al,
             ca: self.0.ca,
+
+            upstream_no_tls: self.0.upstream,
             http_connector: Ok(https),
             client: None,
             http_handler: NoopHandler::new(),
@@ -194,6 +210,8 @@ impl<CA> ProxyBuilder<WantsClient<CA>> {
                 return ProxyBuilder(WantsHandlers {
                     al: self.0.al,
                     ca: self.0.ca,
+
+                    upstream_no_tls: self.0.upstream,
                     http_connector: Err(Error::from(e)),
                     client: None,
                     http_handler: NoopHandler::new(),
@@ -226,6 +244,8 @@ impl<CA> ProxyBuilder<WantsClient<CA>> {
         ProxyBuilder(WantsHandlers {
             al: self.0.al,
             ca: self.0.ca,
+
+            upstream_no_tls: self.0.upstream,
             http_connector: Ok(https),
             client: None,
             http_handler: NoopHandler::new(),
@@ -250,6 +270,8 @@ impl<CA> ProxyBuilder<WantsClient<CA>> {
                 return ProxyBuilder(WantsHandlers {
                     al: self.0.al,
                     ca: self.0.ca,
+
+                    upstream_no_tls: self.0.upstream,
                     http_connector: Err(Error::from(e)),
                     client: None,
                     http_handler: NoopHandler::new(),
@@ -267,6 +289,8 @@ impl<CA> ProxyBuilder<WantsClient<CA>> {
         ProxyBuilder(WantsHandlers {
             al: self.0.al,
             ca: self.0.ca,
+
+            upstream_no_tls: self.0.upstream,
             http_connector: Ok(https),
             client: None,
             http_handler: NoopHandler::new(),
@@ -288,6 +312,7 @@ impl<CA> ProxyBuilder<WantsClient<CA>> {
         ProxyBuilder(WantsHandlers {
             al: self.0.al,
             ca: self.0.ca,
+            upstream_no_tls: self.0.upstream,
             http_connector: Ok(connector),
             client: None,
             http_handler: NoopHandler::new(),
@@ -303,6 +328,7 @@ impl<CA> ProxyBuilder<WantsClient<CA>> {
 pub struct WantsHandlers<CA, C, H, W, F> {
     al: AddrOrListener,
     ca: CA,
+    upstream_no_tls: Option<Uri>,
     http_connector: Result<C, Error>,
     client: Option<ClientBuilder>,
     http_handler: H,
@@ -321,6 +347,7 @@ impl<CA, C, H, W, F> ProxyBuilder<WantsHandlers<CA, C, H, W, F>> {
         ProxyBuilder(WantsHandlers {
             al: self.0.al,
             ca: self.0.ca,
+            upstream_no_tls: self.0.upstream_no_tls,
             http_connector: self.0.http_connector,
             client: self.0.client,
             http_handler,
@@ -339,6 +366,7 @@ impl<CA, C, H, W, F> ProxyBuilder<WantsHandlers<CA, C, H, W, F>> {
         ProxyBuilder(WantsHandlers {
             al: self.0.al,
             ca: self.0.ca,
+            upstream_no_tls: self.0.upstream_no_tls,
             http_connector: self.0.http_connector,
             client: self.0.client,
             http_handler: self.0.http_handler,
@@ -381,6 +409,8 @@ impl<CA, C, H, W, F> ProxyBuilder<WantsHandlers<CA, C, H, W, F>> {
         ProxyBuilder(WantsHandlers {
             al: self.0.al,
             ca: self.0.ca,
+
+            upstream_no_tls: self.0.upstream_no_tls,
             http_connector: self.0.http_connector,
             client: self.0.client,
             http_handler: self.0.http_handler,
@@ -399,6 +429,7 @@ impl<CA, C, H, W, F> ProxyBuilder<WantsHandlers<CA, C, H, W, F>> {
         Ok(Proxy {
             al: self.0.al,
             ca: Arc::new(self.0.ca),
+            upstream_no_tls: self.0.upstream_no_tls,
             http_connector: self.0.http_connector?,
             client: self.0.client,
             http_handler: self.0.http_handler,
