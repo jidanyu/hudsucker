@@ -183,6 +183,7 @@ impl<CA> ProxyBuilder<WantsClient<CA>> {
     ) -> ProxyBuilder<WantsHandlers<CA, impl Connect + Clone, NoopHandler, NoopHandler, Pending<()>>>
     {
         use hyper_rustls::ConfigBuilderExt;
+        use tokio_rustls::TlsConnector;
 
         // 1. 和原来一样先搞出 rustls_config
         let rustls_config = match ClientConfig::builder_with_provider(Arc::new(provider))
@@ -217,8 +218,10 @@ impl<CA> ProxyBuilder<WantsClient<CA>> {
 
         // 3. 再用 hyper-http-proxy 把它包成带上游的 ProxyConnector
         let upstream = HttpProxy::new(Intercept::All, upstream_uri);
-        let https = ProxyConnector::from_proxy_unsecured(https, upstream);
 
+        // 4) proxy connector：先 unsecured，再手动塞 TLS（用你自己的 rustls_config）
+        let mut https = ProxyConnector::from_proxy_unsecured(https, upstream);
+        https.set_tls(Some(TlsConnector::from(Arc::new(rustls_config.clone())))); // 或直接用 rustls_config: Arc<...>
         // 4. 剩下照抄原来的逻辑
         ProxyBuilder(WantsHandlers {
             al: self.0.al,

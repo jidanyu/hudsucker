@@ -1,28 +1,21 @@
 use crate::{
-    HttpContext,
-    HttpHandler,
-    RequestOrResponse,
-    WebSocketContext,
-    WebSocketHandler,
-    body::Body,
-    certificate_authority::CertificateAuthority,
-    rewind::Rewind,
+    HttpContext, HttpHandler, RequestOrResponse, WebSocketContext, WebSocketHandler, body::Body,
+    certificate_authority::CertificateAuthority, rewind::Rewind,
 };
 use futures::{Sink, Stream, StreamExt};
 use http::uri::{Authority, Scheme};
 use hyper::{
-    Method,
-    Request,
-    Response,
-    StatusCode,
-    Uri,
+    Method, Request, Response, StatusCode, Uri,
     body::{Bytes, Incoming},
     header::Entry,
     service::service_fn,
     upgrade::Upgraded,
 };
 use hyper_util::{
-    client::legacy::{Client, connect::Connect},
+    client::legacy::{
+        Client,
+        connect::{Connect, HttpConnector},
+    },
     rt::{TokioExecutor, TokioIo},
     server::conn::auto::Builder as ServerBuilder,
 };
@@ -30,11 +23,13 @@ use std::{convert::Infallible, net::SocketAddr, sync::Arc};
 use tokio::{io::AsyncReadExt, net::TcpStream, task::JoinHandle};
 use tokio_rustls::TlsAcceptor;
 use tokio_tungstenite::{
-    Connector,
-    WebSocketStream,
+    Connector, WebSocketStream,
     tungstenite::{self, Message},
 };
 use tracing::{Instrument, Span, error, info_span, instrument, warn};
+
+use hyper_http_proxy::{Intercept, Proxy as HttpProxy, ProxyConnector};
+use tower_service::Service as TowerService;
 
 fn bad_request() -> Response<Body> {
     Response::builder()
@@ -221,13 +216,44 @@ where
                                 }
                             }
 
-                            let mut server = match TcpStream::connect(authority.as_ref()).await {
+                            // let mut server = match TcpStream::connect(authority.as_ref()).await {
+                            //     Ok(server) => server,
+                            //     Err(e) => {
+                            //         error!("Failed to connect to {}: {}", authority, e);
+                            //         return;
+                            //     }
+                            // };
+                            // should_intercept == false 分支里，替换直连为“走上游 CONNECT”
+                            let upstream_uri: Uri = "http://127.0.0.1:7890".parse().unwrap(); // 你可以改成从 self 里取
+                            let upstream = HttpProxy::new(Intercept::All, upstream_uri);
+
+                            // 关键：unsecured => tls = None（只建 CONNECT 隧道，不做 TLS 握手）
+                            let mut tunnel = ProxyConnector::from_proxy_unsecured(
+                                HttpConnector::new(),
+                                upstream,
+                            );
+
+                            // 关键：scheme 必须是 https，这样 ProxyConnector 才会对上游发 CONNECT
+                            let dst = Uri::builder()
+                                .scheme("https")
+                                .authority(authority.clone()) // authority 形如 example.com:443
+                                .path_and_query("/")
+                                .build()
+                                .expect("build dst uri");
+
+                            let server = match TowerService::call(&mut tunnel, dst).await {
                                 Ok(server) => server,
                                 Err(e) => {
-                                    error!("Failed to connect to {}: {}", authority, e);
+                                    error!(
+                                        "Failed to CONNECT via upstream to {}: {}",
+                                        authority, e
+                                    );
                                     return;
                                 }
                             };
+
+                            // ✅ 关键：ProxyStream 是 hyper I/O，包一层 TokioIo 变成 tokio I/O
+                            let mut server = TokioIo::new(server);
 
                             if let Err(e) =
                                 tokio::io::copy_bidirectional(&mut upgraded, &mut server).await
